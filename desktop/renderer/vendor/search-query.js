@@ -20,8 +20,13 @@
     if (range === '本月' || range === 'month') return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
     if (range === '今年' || range === 'year') return new Date(d.getFullYear(), 0, 1).getTime();
     if (/^\d{4}-\d{2}-\d{2}$/.test(range)) {
-      const t = new Date(range + 'T00:00:00').getTime();
-      return Number.isNaN(t) ? 0 : t;
+      const parts = range.split('-').map(Number);
+      const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+      // 阻止 2026-02-31 静默进位成 2026-03-03
+      if (dt.getFullYear() !== parts[0] || dt.getMonth() !== parts[1] - 1 || dt.getDate() !== parts[2]) {
+        return 0;
+      }
+      return dt.getTime();
     }
     return 0;
   }
@@ -45,7 +50,6 @@
       if (time) {
         const value = startOf(time[1], new Date());
         if (value) since = value;
-        else if (/^\d{4}-\d{2}-\d{2}$/.test(time[1])) since = new Date(time[1] + 'T00:00:00').getTime();
         continue;
       }
 

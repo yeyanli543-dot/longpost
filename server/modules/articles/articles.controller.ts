@@ -17,7 +17,7 @@ import { CreateArticleDto } from './dto/create-article.dto';
 import { UpdateArticleDto } from './dto/update-article.dto';
 import { JwtAuthGuard, OptionalJwtAuthGuard, type AuthRequest } from '../auth/jwt-auth.guard';
 import { IdempotencyGuard } from '@server/common/guards/idempotency.guard';
-import { validateUUIDParam } from '@server/common/utils/validation';
+import { validateUUIDParam, parsePositiveInt } from '@server/common/utils/validation';
 import type {
   ArticleDetail,
   ArticleSummary,
@@ -109,8 +109,8 @@ export class ArticlesController {
       type === 'posts' || type === 'articles' || type === 'users' || type === 'hashtags'
         ? type
         : 'all';
-    const pageNum = page ? parseInt(page, 10) : 1;
-    const pageSizeNum = pageSize ? parseInt(pageSize, 10) : 20;
+    const pageNum = parsePositiveInt(page, 1);
+    const pageSizeNum = parsePositiveInt(pageSize, 20, 50);
     return this.articlesService.search(q || '', safeType, pageNum, pageSizeNum);
   }
 

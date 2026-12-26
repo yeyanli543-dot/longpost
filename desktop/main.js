@@ -306,6 +306,8 @@ async function aiConsumeSse(res, onData) {
       onData(line.slice(5).trim());
     }
   }
+  const tail = buf.trim();
+  if (tail.startsWith('data:')) onData(tail.slice(5).trim());
 }
 
 /**
@@ -323,6 +325,15 @@ async function runAiChat(payload, onDelta, signal) {
   const messages = Array.isArray(payload.messages) ? payload.messages : [];
 
   if (!baseUrl) throw new Error('还没有配置服务地址');
+  let parsedAiUrl;
+  try {
+    parsedAiUrl = new URL(baseUrl);
+  } catch {
+    throw new Error('AI 服务地址不是合法的 URL');
+  }
+  if (parsedAiUrl.protocol !== 'http:' && parsedAiUrl.protocol !== 'https:') {
+    throw new Error('AI 服务地址只支持 http / https 协议');
+  }
   if (!model) throw new Error('还没有配置模型名称');
   if (!messages.length) throw new Error('没有要发送的内容');
 
@@ -475,8 +486,13 @@ function registerIpc() {
     return new Promise((resolve) => {
       try {
         const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          resolve({ ok: false, status: 0, statusText: '仅支持 http/https 协议', headers: {}, data: '', error: '仅支持 http/https 协议' });
+          return;
+        }
         const isHttps = parsed.protocol === 'https:';
         const client = isHttps ? require('node:https') : require('node:http');
+        const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 
         const reqHeaders = { ...headers };
         let payload = null;
@@ -499,8 +515,20 @@ function registerIpc() {
 
         const req = client.request(options, (res) => {
           const chunks = [];
-          res.on('data', (chunk) => chunks.push(chunk));
+          let received = 0;
+          let aborted = false;
+          res.on('data', (chunk) => {
+            if (aborted) return;
+            received += chunk.length;
+            if (received > MAX_RESPONSE_BYTES) {
+              aborted = true;
+              req.destroy(new Error('响应体超过 32MB 上限'));
+              return;
+            }
+            chunks.push(chunk);
+          });
           res.on('end', () => {
+            if (aborted) return;
             const buf = Buffer.concat(chunks);
             const text = buf.toString('utf8');
             resolve({
@@ -655,8 +683,13 @@ function registerIpc() {
       fs.mkdirSync(path.join(outDir, 'posts'), { recursive: true });
 
       fs.writeFileSync(path.join(outDir, 'index.html'), data.indexHtml, 'utf8');
+      const postsDir = path.join(outDir, 'posts');
       for (const post of posts) {
-        fs.writeFileSync(path.join(outDir, 'posts', post.slug + '.html'), post.html, 'utf8');
+        const rawSlug = String(post.slug || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+        if (!rawSlug || rawSlug === '.' || rawSlug === '..') continue;
+        const target = safeResolve(postsDir, rawSlug + '.html');
+        if (!target) continue;
+        fs.writeFileSync(target, post.html, 'utf8');
       }
       if (data.feed) fs.writeFileSync(path.join(outDir, 'feed.xml'), data.feed, 'utf8');
       if (data.sitemap) fs.writeFileSync(path.join(outDir, 'sitemap.xml'), data.sitemap, 'utf8');
@@ -788,7 +821,7 @@ function registerIpc() {
       if (!fs.existsSync(file)) return { ok: true, entries: [] };
       const data = JSON.parse(fs.readFileSync(file, 'utf8'));
       const entries = Object.keys(data)
-        .sort((a, b) => (a < b ? 1 : -1))
+        .sort((a, b) => updater.compareVersions(b, a))
         .map((version) => ({ version, items: data[version] }));
       return { ok: true, current: app.getVersion(), entries };
     } catch (error) {

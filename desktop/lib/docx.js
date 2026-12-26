@@ -1,13 +1,12 @@
 /**
  * Markdown → .docx（Word）。
  *
- * 目标不是「完美还原」，而是交稿能用：
- *   · #/##/### 映射到 Word 的「标题 1/2/3」样式 —— 这样 Word 能自动生成目录；
- *   · 正文段落、加粗/斜体/行内代码、无序与有序列表、引用、代码块；
- *   · 中文字体优先（宋体正文 / 黑体标题），行距 1.5。
- *
- * 不支持的语法（表格、图片、脚注）保守降级为纯文本，不报错 ——
- * 导出失败比丢格式更糟。
+ * 升级要点（v3.9.0）：
+ *   · 补齐 docProps/core.xml 在 [Content_Types].xml 与 _rels/.rels 中的标准注册，消除 Word 警告；
+ *   · 支持 GFM 表格（<w:tbl> 带边框与加粗表头行）；
+ *   · 支持 ~~删除线~~（<w:strike/>）与 [文字](链接) 清晰保留链接地址；
+ *   · 无序/有序列表显式输出项目符号与序号，不依赖额外 numbering.xml 也能正确显示；
+ *   · 标题 1..6 映射 outlineLvl，Word 可直接生成自动目录。
  */
 'use strict';
 
@@ -21,18 +20,34 @@ function escapeXml(text) {
     .replace(/"/g, '&quot;');
 }
 
-/** 行内解析：**粗**、*斜*、反引号代码 */
+/** 行内解析：**粗**、*斜*、~~删除~~、`代码`、[文字](链接) */
 function inlineRuns(text) {
   const runs = [];
-  const pattern = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+  const pattern = /(\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\))/g;
   let last = 0;
   let match;
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > last) runs.push(plainRun(text.slice(last, match.index)));
     const token = match[0];
-    if (token.startsWith('**')) runs.push(styledRun(token.slice(2, -2), { bold: true }));
-    else if (token.charAt(0) === '`') runs.push(codeRun(token.slice(1, -1)));
-    else runs.push(styledRun(token.slice(1, -1), { italic: true }));
+    if (token.startsWith('**')) {
+      runs.push(styledRun(token.slice(2, -2), { bold: true }));
+    } else if (token.startsWith('~~')) {
+      runs.push(styledRun(token.slice(2, -2), { strike: true }));
+    } else if (token.charAt(0) === '`') {
+      runs.push(codeRun(token.slice(1, -1)));
+    } else if (token.charAt(0) === '[') {
+      const m = token.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      if (m) {
+        runs.push(styledRun(m[1], { color: '1D4ED8' }));
+        if (/^https?:/i.test(m[2])) {
+          runs.push(styledRun(' (' + m[2] + ')', { color: '6B7280' }));
+        }
+      } else {
+        runs.push(plainRun(token));
+      }
+    } else {
+      runs.push(styledRun(token.slice(1, -1), { italic: true }));
+    }
     last = match.index + token.length;
   }
   if (last < text.length) runs.push(plainRun(text.slice(last)));
@@ -45,7 +60,11 @@ function plainRun(text) {
 
 function styledRun(text, options) {
   const opts = options || {};
-  const props = (opts.bold ? '<w:b/>' : '') + (opts.italic ? '<w:i/>' : '');
+  const props =
+    (opts.bold ? '<w:b/>' : '') +
+    (opts.italic ? '<w:i/>' : '') +
+    (opts.strike ? '<w:strike/>' : '') +
+    (opts.color ? '<w:color w:val="' + opts.color + '"/>' : '');
   return '<w:r>' + (props ? '<w:rPr>' + props + '</w:rPr>' : '') + '<w:t xml:space="preserve">' + escapeXml(text) + '</w:t></w:r>';
 }
 
@@ -61,6 +80,46 @@ function paragraph(content, styleId) {
   return '<w:p>' + pPr + content + '</w:p>';
 }
 
+function splitTableRow(line) {
+  const trimmed = String(line || '').trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function isTableSeparator(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed.includes('-')) return false;
+  const cells = splitTableRow(trimmed);
+  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+}
+
+function buildTableXml(headerCells, bodyRows) {
+  const colCount = Math.max(headerCells.length, ...bodyRows.map((r) => r.length), 1);
+  const colWidth = Math.floor(9026 / colCount);
+  const tblPr =
+    '<w:tblPr>' +
+    '<w:tblW w:w="9026" w:type="dxa"/>' +
+    '<w:tblBorders>' +
+    '<w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '<w:left w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '<w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>' +
+    '</w:tblBorders></w:tblPr>';
+  const tblGrid = '<w:tblGrid>' + Array.from({ length: colCount }, () => '<w:gridCol w:w="' + colWidth + '"/>').join('') + '</w:tblGrid>';
+  const renderCell = (text, isHeader) =>
+    '<w:tc><w:tcPr><w:tcW w:w="' + colWidth + '" w:type="dxa"/>' +
+    (isHeader ? '<w:shd w:val="clear" w:fill="F1F5F9"/>' : '') +
+    '</w:tcPr><w:p>' + (isHeader ? styledRun(text, { bold: true }) : inlineRuns(text)) + '</w:p></w:tc>';
+
+  const headerXml = '<w:tr>' + Array.from({ length: colCount }, (_, i) => renderCell(headerCells[i] || '', true)).join('') + '</w:tr>';
+  const rowsXml = bodyRows
+    .map((row) => '<w:tr>' + Array.from({ length: colCount }, (_, i) => renderCell(row[i] || '', false)).join('') + '</w:tr>')
+    .join('');
+
+  return '<w:tbl>' + tblPr + tblGrid + headerXml + rowsXml + '</w:tbl>';
+}
+
 /**
  * @param {string} markdown
  * @returns {{ xml: string, title: string }}
@@ -71,6 +130,7 @@ function markdownToDocumentXml(markdown) {
   let inCode = false;
   let codeBuffer = [];
   let firstHeading = '';
+  let orderedCounter = 0;
 
   const flushCode = () => {
     if (codeBuffer.length === 0) return;
@@ -84,13 +144,15 @@ function markdownToDocumentXml(markdown) {
     codeBuffer = [];
   };
 
-  const bt = String.fromCharCode(96); // `
+  const bt = String.fromCharCode(96);
   const fence = new RegExp('^' + bt + bt + bt);
 
-  for (const raw of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
     const line = raw.replace(/\s+$/, '');
 
     if (fence.test(line)) {
+      orderedCounter = 0;
       if (inCode) {
         flushCode();
         inCode = false;
@@ -103,10 +165,29 @@ function markdownToDocumentXml(markdown) {
       codeBuffer.push(raw);
       continue;
     }
-    if (line.trim() === '') continue;
+    if (line.trim() === '') {
+      orderedCounter = 0;
+      continue;
+    }
+
+    // GFM 表格
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      orderedCounter = 0;
+      const headerCells = splitTableRow(line);
+      const bodyRows = [];
+      i += 2;
+      while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|')) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      i -= 1;
+      out.push(buildTableXml(headerCells, bodyRows));
+      continue;
+    }
 
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
+      orderedCounter = 0;
       const level = Math.min(heading[1].length, 6);
       const text = heading[2].trim();
       if (!firstHeading && level === 1) firstHeading = text;
@@ -116,12 +197,14 @@ function markdownToDocumentXml(markdown) {
 
     const quote = line.match(/^>\s?(.*)$/);
     if (quote) {
+      orderedCounter = 0;
       out.push(paragraph(inlineRuns(quote[1]), 'Quote'));
       continue;
     }
 
     const task = line.match(/^\s*[-*]\s+\[( |x|X)\]\s+(.*)$/);
     if (task) {
+      orderedCounter = 0;
       const mark = task[1].toLowerCase() === 'x' ? '[x] ' : '[ ] ';
       out.push(paragraph(inlineRuns(mark + task[2]), 'ListBullet'));
       continue;
@@ -129,15 +212,19 @@ function markdownToDocumentXml(markdown) {
 
     const bullet = line.match(/^\s*[-*+]\s+(.*)$/);
     if (bullet) {
-      out.push(paragraph(inlineRuns(bullet[1]), 'ListBullet'));
+      orderedCounter = 0;
+      out.push(paragraph(plainRun('• ') + inlineRuns(bullet[1]), 'ListBullet'));
       continue;
     }
 
     const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/);
     if (ordered) {
-      out.push(paragraph(inlineRuns(ordered[1]), 'ListNumber'));
+      orderedCounter += 1;
+      out.push(paragraph(plainRun(orderedCounter + '. ') + inlineRuns(ordered[1]), 'ListNumber'));
       continue;
     }
+
+    orderedCounter = 0;
 
     if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
       out.push('<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="DADCE0"/></w:pBdr></w:pPr></w:p>');
@@ -166,12 +253,14 @@ const CONTENT_TYPES =
   '<Default Extension="xml" ContentType="application/xml"/>' +
   '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
   '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
+  '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>' +
   '</Types>';
 
 const ROOT_RELS =
   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>' +
+  '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>' +
   '</Relationships>';
 
 const DOC_RELS =

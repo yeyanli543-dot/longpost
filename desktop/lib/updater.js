@@ -150,16 +150,41 @@ function fetchJson(url) {
   });
 }
 
-/** 下载到 dest，边下边算 sha256，回调进度 */
+/** 下载到 dest，边下边算 sha256，回调进度（附带超时与失败清理半成品） */
 function downloadFile(url, dest, onProgress) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return Promise.reject(new Error('下载地址不合法'));
+  }
+  if (parsed.protocol !== 'https:') {
+    return Promise.reject(new Error('安全拦截：仅允许从 https 地址下载更新包'));
+  }
+
   return new Promise((resolve, reject) => {
     const request = net.request({ url, method: 'GET', redirect: 'follow' });
     request.setHeader('User-Agent', 'LongPost-Desktop-Updater');
+    let finished = false;
+    const cleanup = () => {
+      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch { /* 忽略 */ }
+    };
+    const fail = (err) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      cleanup();
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      request.abort();
+      fail(new Error('下载更新包超时'));
+    }, 120000);
 
     request.on('response', (response) => {
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        reject(new Error('下载失败：HTTP ' + response.statusCode));
         response.resume();
+        fail(new Error('下载失败：HTTP ' + response.statusCode));
         return;
       }
 
@@ -168,7 +193,13 @@ function downloadFile(url, dest, onProgress) {
       const hash = crypto.createHash('sha256');
       let received = 0;
 
+      out.on('error', (err) => {
+        request.abort();
+        fail(err);
+      });
+
       response.on('data', (chunk) => {
+        if (finished) return;
         received += chunk.length;
         hash.update(chunk);
         out.write(chunk);
@@ -176,16 +207,22 @@ function downloadFile(url, dest, onProgress) {
       });
 
       response.on('end', () => {
-        out.end(() => resolve({ sha256: hash.digest('hex'), bytes: received }));
+        if (finished) return;
+        clearTimeout(timer);
+        out.end(() => {
+          if (finished) return;
+          finished = true;
+          resolve({ sha256: hash.digest('hex'), bytes: received });
+        });
       });
 
       response.on('error', (err) => {
         out.destroy();
-        reject(err);
+        fail(err);
       });
     });
 
-    request.on('error', reject);
+    request.on('error', fail);
     request.end();
   });
 }
@@ -302,7 +339,17 @@ async function checkForUpdates(options = {}) {
   const currentVersion = options.currentVersion || app.getVersion();
   const feed = options.feed || DEFAULT_FEED;
 
-  const release = await fetchJson(feed);
+  let release;
+  try {
+    release = await fetchJson(feed);
+  } catch (err) {
+    // 默认 GitHub API 易触发未认证 403/429 限流，自动回退到 /releases/latest 302 跳转探测
+    const isDefaultFeed = !options.feed || options.feed === DEFAULT_FEED;
+    if (isDefaultFeed) {
+      return checkViaRedirect(currentVersion);
+    }
+    throw err;
+  }
 
   // 兼容两种清单：GitHub Release 结构 / 自己的极简 JSON { version, notes, url, sha256 }
   const latestVersion = String(release.tag_name || release.version || '').replace(/^v/i, '');
@@ -352,7 +399,8 @@ async function downloadUpdate(info, options = {}) {
 
   const dir = options.dir || path.join(app.getPath('userData'), 'updates');
   fs.mkdirSync(dir, { recursive: true });
-  const dest = path.join(dir, info.assetName || 'LongPost-update.bin');
+  const safeAssetName = path.basename(String(info.assetName || 'LongPost-update.bin')).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_');
+  const dest = path.join(dir, safeAssetName || 'LongPost-update.bin');
 
   const { sha256 } = await downloadFile(info.url, dest, options.onProgress);
 
@@ -404,6 +452,7 @@ module.exports = {
   normalizeName,
   parseLatestTag,
   assetUrlFor,
+  checkViaRedirect,
   checkForUpdates,
   downloadUpdate,
   installUpdate,

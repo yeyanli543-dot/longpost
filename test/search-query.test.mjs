@@ -37,8 +37,8 @@ describe('搜索语法：解析', () => {
     assert.equal(new Date(r.since).getMonth(), 9);
   });
 
-  it('无法识别的条件被忽略，不崩', () => {
-    const r = parseSearchQuery('时间:火星 标签: 正文');
+  it('无法识别的条件与非法日历日期被忽略，不崩', () => {
+    const r = parseSearchQuery('时间:火星 时间:2026-02-31 标签: 正文');
     assert.equal(r.since, 0);
     assert.equal(r.text, '正文');
   });

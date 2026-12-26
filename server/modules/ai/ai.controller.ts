@@ -99,7 +99,11 @@ export class AiController {
     if (typeof (res as any).flushHeaders === 'function') (res as any).flushHeaders();
 
     const abort = new AbortController();
-    req.on('close', () => abort.abort());
+    // 监听 res 的 close（而非 req）：Node 16+ 中 req close 在请求体读完即触发，
+    // 只有在响应未结束时关闭才代表客户端真正断开了 SSE 连接。
+    res.on('close', () => {
+      if (!res.writableEnded) abort.abort();
+    });
 
     const send = (payload: Record<string, unknown>) => {
       if (res.writableEnded) return;

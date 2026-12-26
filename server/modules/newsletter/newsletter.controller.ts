@@ -18,6 +18,7 @@ import { SubscribeDto } from './dto/subscribe.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { AdminGuard } from '../auth/admin.guard';
 import { buildStatusPage } from '@server/common/utils/newsletter';
+import { parsePositiveInt } from '@server/common/utils/validation';
 
 @Controller('api/newsletter')
 export class NewsletterController {
@@ -79,7 +80,7 @@ export class NewsletterController {
   @Get('subscribers')
   @UseGuards(JwtAuthGuard, AdminGuard)
   async list(@Query('limit') limit?: string) {
-    return this.newsletter.list(limit ? Number(limit) : 100);
+    return this.newsletter.list(parsePositiveInt(limit, 100, 500));
   }
 
   @Get('export')

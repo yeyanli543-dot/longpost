@@ -35,13 +35,35 @@ async function bootstrap() {
     origin: corsOrigin,
     credentials: true,
   });
+  app.disable('x-powered-by');
+  app.enableShutdownHooks();
+
+  // 全局安全响应头
+  app.use((_req: import('express').Request, res: import('express').Response, next: import('express').NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()');
+    res.setHeader('X-XSS-Protection', '0');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+    }
+    next();
+  });
+
   // 启用 Gzip/Brotli 高效 HTTP 传输压缩
   app.use(compression());
-  app.use(json({ limit: '25mb' }));
-  app.use(urlencoded({ extended: true, limit: '25mb' }));
-  // 用户上传的文件落在磁盘上，由本站直接托管
+  app.use(json({ limit: '15mb' }));
+  app.use(urlencoded({ extended: true, limit: '15mb' }));
+  // 用户上传的文件落在磁盘上，由本站直接托管（附加 nosniff 与 sandbox 防止同源主动脚本执行）
   mkdirSync(uploadConfig.dir, { recursive: true });
-  app.useStaticAssets(uploadConfig.dir, { prefix: `${uploadConfig.urlPrefix}/` });
+  app.useStaticAssets(uploadConfig.dir, {
+    prefix: `${uploadConfig.urlPrefix}/`,
+    setHeaders: (res: import('express').Response) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', 'sandbox');
+    },
+  });
   // 第三方前端静态资源（echarts 等），公开阅读页要靠它渲染图表
   app.useStaticAssets(vendorConfig.dir, { prefix: `${vendorConfig.urlPrefix}/` });
   // 托管构建后的前端静态资源（/assets/*、/sw.js、/manifest.json 等），index: false 避免抢占 ViewController 的 SSR 注入

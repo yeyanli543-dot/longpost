@@ -7,6 +7,7 @@
  */
 
 import { logger } from './logger';
+import { getToken } from '@/api/token-storage';
 
 export interface DesktopArticlePayload {
   id?: string;
@@ -280,11 +281,14 @@ class UniversalPlatformAdapter implements PlatformAdapter {
       return this.bridge.webdavRequest(options);
     }
 
-    // 浏览器端：优先尝试通过后端中继代理 /api/sync/webdav-proxy 规避 CORS
+    // 浏览器端：优先尝试通过后端中继代理 /api/sync/webdav-proxy 规避 CORS（携带登录态 JWT）
     try {
+      const token = getToken();
+      const proxyHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) proxyHeaders.Authorization = `Bearer ${token}`;
       const res = await fetch('/api/sync/webdav-proxy', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: proxyHeaders,
         body: JSON.stringify(options),
       });
       if (res.ok) {

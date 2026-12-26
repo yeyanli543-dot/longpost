@@ -22,10 +22,13 @@ import {
 import { eq, and, asc, desc, sql } from 'drizzle-orm';
 import {
   renderArticleBody,
+  estimateReadingMinutes,
+  safeJsonScriptContent,
   formatSize,
   getFileExt,
   formatDate,
 } from '@server/common/utils/markdown-render';
+import { resolveSafeBaseUrl } from '@server/common/utils/validation';
 import {
   buildArticleHtml,
   buildNotFoundHtml,
@@ -38,28 +41,17 @@ import {
 import { ASSET_BASE_PATH } from '@server/config/client.config';
 
 function getRequestBaseUrl(req: Request): string {
-  const forwardedHost = req.headers['x-forwarded-host'];
-  const forwardedProto = req.headers['x-forwarded-proto'];
-  const host = (forwardedHost as string) || req.get('host') || '';
-  const protocol = (forwardedProto as string) || req.protocol || 'https';
-  return `${protocol}://${host}`;
+  return (
+    resolveSafeBaseUrl(req.headers, req.protocol || 'https') ||
+    `http://localhost:${process.env.SERVER_PORT || '3000'}`
+  );
 }
 
-function toAbsoluteUrl(url: string, baseUrl: string, reqPath: string): string {
+function toAbsoluteUrl(url: string, baseUrl: string, _reqPath: string): string {
   if (!url) return url;
+  // 保留合法的外链图片地址，不要强行改写到本站域名
   if (url.startsWith('http://') || url.startsWith('https://')) {
-    try {
-      const u = new URL(url);
-      const base = new URL(baseUrl);
-      if (u.host !== base.host) {
-        u.protocol = base.protocol;
-        u.host = base.host;
-        return u.toString();
-      }
-      return url;
-    } catch {
-      return url;
-    }
+    return url;
   }
   const { protocol, host } = new URL(baseUrl);
   if (url.startsWith('/')) return `${protocol}//${host}${url}`;
@@ -127,7 +119,7 @@ export class ViewController {
     res: Response,
   ): Promise<void> {
     const platformData = (req as any).__platform_data__ ?? {};
-    const platformJson = JSON.stringify(platformData).replace(/'/g, "\\'");
+    const platformJson = safeJsonScriptContent(platformData);
     const baseUrl = getRequestBaseUrl(req);
     const fullUrl = `${baseUrl}${req.originalUrl}`;
 
@@ -185,6 +177,7 @@ export class ViewController {
         commentCount: article.commentCount,
         likeCount: article.likeCount,
         bookmarkCount: article.bookmarkCount,
+        readingMinutes: estimateReadingMinutes(article.content),
       });
 
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -419,7 +412,7 @@ export class ViewController {
   async render(@Req() req: Request): Promise<OgRenderData> {
     const platformData = (req as any).__platform_data__ ?? {};
     const baseData: OgRenderData = {
-      __platform__: JSON.stringify(platformData),
+      __platform__: safeJsonScriptContent(platformData),
       ogTitle: 'LongPost',
       ogDescription: '长文发布平台',
       ogImage: '',

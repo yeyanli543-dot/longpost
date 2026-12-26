@@ -222,34 +222,81 @@
       return 'sh:' + (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
     }
 
-    /** 使用空间密钥对私密空间文章字段进行流式加密（公共空间保持明文以兼容既有工具）。 */
-    function cipherField(plain, spaceKey) {
-      const text = String(plain == null ? '' : plain);
-      const key = String(spaceKey || '');
-      if (!key || !text) return text;
-      let state = 0x9e3779b9;
-      for (let i = 0; i < key.length; i += 1) {
-        state = Math.imul(state ^ key.charCodeAt(i), 0x85ebca6b) >>> 0;
+    // ------------------------------------------------------------ 私密空间 AES-256-GCM 加密（enc2:）
+    // 线格式完全统一：enc2:<base64(iv[12] || ciphertext || authTag[16])>
+    // Node 主进程（node:crypto）与浏览器/Android WebView（WebCrypto subtle）互通解密；
+    // 保留 enc1: 只读解码兼容，旧文章在下次保存时自动无感升级为 enc2:。
+    const ENC2_SALT = 'longpost-space-aes256gcm-v2';
+    const ENC2_ITERATIONS = 100000;
+    const nodeKeyCache = new Map();
+    const webKeyCache = new Map();
+
+    function getNodeCrypto() {
+      if (typeof require !== 'function') return null;
+      try {
+        return require('node:crypto');
+      } catch {
+        return null;
       }
-      let out = 'enc1:';
-      for (let i = 0; i < text.length; i += 1) {
-        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-        const mask = (state >>> 16) & 0xffff;
-        const enc = (text.charCodeAt(i) ^ mask) & 0xffff;
-        out += enc.toString(16).padStart(4, '0');
+    }
+
+    function bytesToBase64(bytes) {
+      if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+        return Buffer.from(bytes).toString('base64');
       }
+      let bin = '';
+      const CHUNK = 0x8000;
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+      }
+      return btoa(bin);
+    }
+
+    function base64ToBytes(b64) {
+      if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+        return new Uint8Array(Buffer.from(b64, 'base64'));
+      }
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
       return out;
     }
 
-    function decipherField(stored, spaceKey) {
-      const raw = String(stored == null ? '' : stored);
-      if (!raw.startsWith('enc1:')) return raw;
-      const key = String(spaceKey || '');
-      if (!key) return '';
+    function deriveNodeKey(nodeCrypto, spaceKey) {
+      if (nodeKeyCache.has(spaceKey)) return nodeKeyCache.get(spaceKey);
+      const promise = new Promise((resolve, reject) => {
+        nodeCrypto.pbkdf2(spaceKey, ENC2_SALT, ENC2_ITERATIONS, 32, 'sha256', (err, key) => {
+          if (err) reject(err);
+          else resolve(key);
+        });
+      });
+      nodeKeyCache.set(spaceKey, promise);
+      return promise;
+    }
+
+    function deriveWebKey(subtle, spaceKey) {
+      if (webKeyCache.has(spaceKey)) return webKeyCache.get(spaceKey);
+      const enc = new TextEncoder();
+      const promise = subtle
+        .importKey('raw', enc.encode(spaceKey), 'PBKDF2', false, ['deriveKey'])
+        .then((baseKey) =>
+          subtle.deriveKey(
+            { name: 'PBKDF2', salt: enc.encode(ENC2_SALT), iterations: ENC2_ITERATIONS, hash: 'SHA-256' },
+            baseKey,
+            { name: 'AES-GCM', length: 256 },
+            false,
+            ['encrypt', 'decrypt'],
+          ),
+        );
+      webKeyCache.set(spaceKey, promise);
+      return promise;
+    }
+
+    function decipherLegacyEnc1(raw, spaceKey) {
       const hex = raw.slice(5);
       let state = 0x9e3779b9;
-      for (let i = 0; i < key.length; i += 1) {
-        state = Math.imul(state ^ key.charCodeAt(i), 0x85ebca6b) >>> 0;
+      for (let i = 0; i < spaceKey.length; i += 1) {
+        state = Math.imul(state ^ spaceKey.charCodeAt(i), 0x85ebca6b) >>> 0;
       }
       let out = '';
       for (let i = 0; i + 4 <= hex.length; i += 4) {
@@ -261,20 +308,93 @@
       return out;
     }
 
-    function decodeArticle(a, spaceKey) {
+    async function cipherField(plain, spaceKey) {
+      const text = String(plain == null ? '' : plain);
+      const key = String(spaceKey || '');
+      if (!key || !text) return text;
+
+      const nodeCrypto = getNodeCrypto();
+      if (nodeCrypto && typeof nodeCrypto.createCipheriv === 'function') {
+        const keyBuf = await deriveNodeKey(nodeCrypto, key);
+        const iv = nodeCrypto.randomBytes(12);
+        const cipher = nodeCrypto.createCipheriv('aes-256-gcm', keyBuf, iv);
+        const encrypted = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        return 'enc2:' + Buffer.concat([iv, encrypted, tag]).toString('base64');
+      }
+
+      const subtle = typeof crypto !== 'undefined' && crypto.subtle ? crypto.subtle : null;
+      if (!subtle) {
+        throw new Error('当前环境不支持 AES-256-GCM 加密（缺少 WebCrypto API）');
+      }
+      const webKey = await deriveWebKey(subtle, key);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encoded = new TextEncoder().encode(text);
+      const ct = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, webKey, encoded));
+      const combined = new Uint8Array(iv.length + ct.length);
+      combined.set(iv, 0);
+      combined.set(ct, iv.length);
+      return 'enc2:' + bytesToBase64(combined);
+    }
+
+    async function decipherField(stored, spaceKey) {
+      const raw = String(stored == null ? '' : stored);
+      if (raw.startsWith('enc1:')) {
+        const key = String(spaceKey || '');
+        return key ? decipherLegacyEnc1(raw, key) : '';
+      }
+      if (!raw.startsWith('enc2:')) return raw;
+      const key = String(spaceKey || '');
+      if (!key) return '';
+
+      try {
+        const packed = base64ToBytes(raw.slice(5));
+        if (packed.length < 12 + 16) return '';
+        const iv = packed.subarray(0, 12);
+        const body = packed.subarray(12);
+
+        const nodeCrypto = getNodeCrypto();
+        if (nodeCrypto && typeof nodeCrypto.createDecipheriv === 'function') {
+          const keyBuf = await deriveNodeKey(nodeCrypto, key);
+          const tag = body.subarray(body.length - 16);
+          const ct = body.subarray(0, body.length - 16);
+          const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', keyBuf, iv);
+          decipher.setAuthTag(tag);
+          return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+        }
+
+        const subtle = typeof crypto !== 'undefined' && crypto.subtle ? crypto.subtle : null;
+        if (!subtle) return '';
+        const webKey = await deriveWebKey(subtle, key);
+        const plainBuf = await subtle.decrypt({ name: 'AES-GCM', iv }, webKey, body);
+        return new TextDecoder().decode(plainBuf);
+      } catch {
+        // 密文被篡改或密钥不匹配时拒绝输出明文垃圾
+        return '';
+      }
+    }
+
+    async function decodeArticle(a, spaceKey) {
       if (!a || !spaceKey) return a;
       const history = Array.isArray(a.history)
-        ? a.history.map((h) => ({
-            ...h,
-            title: decipherField(h.title, spaceKey),
-            content: decipherField(h.content, spaceKey),
-          }))
+        ? await Promise.all(
+            a.history.map(async (h) => ({
+              ...h,
+              title: await decipherField(h.title, spaceKey),
+              content: await decipherField(h.content, spaceKey),
+            })),
+          )
         : [];
+      const [title, content, summary] = await Promise.all([
+        decipherField(a.title, spaceKey),
+        decipherField(a.content, spaceKey),
+        decipherField(a.summary, spaceKey),
+      ]);
       return {
         ...a,
-        title: decipherField(a.title, spaceKey),
-        content: decipherField(a.content, spaceKey),
-        summary: decipherField(a.summary, spaceKey),
+        title,
+        content,
+        summary,
         history,
       };
     }
@@ -292,31 +412,35 @@
       const opts = options || {};
       const all = await readAll();
       const spaceKey = opts.spaceKey != null ? String(opts.spaceKey) : await getActiveSpaceKey();
-      const live = all
-        .filter((a) => !a.deletedAt && inSpace(a, spaceKey))
-        .map((a) => decodeArticle(a, spaceKey));
+      const live = await Promise.all(
+        all
+          .filter((a) => !a.deletedAt && inSpace(a, spaceKey))
+          .map((a) => decodeArticle(a, spaceKey)),
+      );
       return sortList(live.map(toListItem), opts.sort);
     }
 
     async function listTrash() {
       const all = await readAll();
       const spaceKey = await getActiveSpaceKey();
-      return all
-        .filter((a) => a.deletedAt && inSpace(a, spaceKey))
-        .map((a) => {
-          const decoded = decodeArticle(a, spaceKey);
-          const item = toListItem(decoded);
-          item.deletedAt = a.deletedAt;
-          return item;
-        })
-        .sort((x, y) => (y.deletedAt || 0) - (x.deletedAt || 0));
+      const items = await Promise.all(
+        all
+          .filter((a) => a.deletedAt && inSpace(a, spaceKey))
+          .map(async (a) => {
+            const decoded = await decodeArticle(a, spaceKey);
+            const item = toListItem(decoded);
+            item.deletedAt = a.deletedAt;
+            return item;
+          }),
+      );
+      return items.sort((x, y) => (y.deletedAt || 0) - (x.deletedAt || 0));
     }
 
     async function getArticle(id) {
       const spaceKey = await getActiveSpaceKey();
       const raw = (await readAll()).find((a) => a.id === id);
       if (!raw || !inSpace(raw, spaceKey)) return null;
-      const found = decodeArticle(raw, spaceKey);
+      const found = await decodeArticle(raw, spaceKey);
       return {
         ...found,
         title: found.title || '未命名',
@@ -352,15 +476,20 @@
       const index = input.id ? list.findIndex((a) => a.id === input.id) : -1;
 
       if (index === -1) {
+        const [encTitle, encContent, encSummary] = await Promise.all([
+          cipherField(title, activeSpace),
+          cipherField(content, activeSpace),
+          cipherField(summary, activeSpace),
+        ]);
         const storedArticle = {
           id: newId(),
-          title: cipherField(title, activeSpace),
-          content: cipherField(content, activeSpace),
+          title: encTitle,
+          content: encContent,
           tags,
-          summary: cipherField(summary, activeSpace),
+          summary: encSummary,
           pinnedAt: input.pinnedAt || 0,
           deletedAt: 0,
-          spaceKey: activeSpace ? '' : '',
+          spaceKey: '',
           spaceHash,
           history: [],
           createdAt: now,
@@ -378,23 +507,36 @@
       }
 
       const prevRaw = list[index];
-      const prevDecoded = decodeArticle(prevRaw, activeSpace);
+      // 阻止跨空间通过 ID 覆盖其他空间的文章
+      if (!inSpace(prevRaw, activeSpace)) {
+        return null;
+      }
+      const prevDecoded = await decodeArticle(prevRaw, activeSpace);
       const history = Array.isArray(prevRaw.history) ? prevRaw.history.slice() : [];
       if (shouldSnapshot(prevDecoded, { content })) {
+        const [histTitle, histContent] = await Promise.all([
+          cipherField(prevDecoded.title || '未命名', activeSpace),
+          cipherField(String(prevDecoded.content || ''), activeSpace),
+        ]);
         history.push({
           at: prevRaw.updatedAt || now,
-          title: cipherField(prevDecoded.title || '未命名', activeSpace),
-          content: cipherField(String(prevDecoded.content || ''), activeSpace),
+          title: histTitle,
+          content: histContent,
         });
         while (history.length > MAX_REVISIONS) history.shift();
       }
 
+      const [encTitle, encContent, encSummary] = await Promise.all([
+        cipherField(title, activeSpace),
+        cipherField(content, activeSpace),
+        cipherField(summary, activeSpace),
+      ]);
       const nextStored = {
         ...prevRaw,
-        title: cipherField(title, activeSpace),
-        content: cipherField(content, activeSpace),
+        title: encTitle,
+        content: encContent,
         tags,
-        summary: cipherField(summary, activeSpace),
+        summary: encSummary,
         pinnedAt: input.pinnedAt == null ? prevRaw.pinnedAt || 0 : input.pinnedAt || 0,
         spaceKey: '',
         spaceHash: spaceHash || String(prevRaw.spaceHash || ''),
@@ -404,7 +546,7 @@
       list[index] = nextStored;
       await writeAll(list);
       return {
-        ...decodeArticle(nextStored, activeSpace),
+        ...(await decodeArticle(nextStored, activeSpace)),
         spaceKey: activeSpace,
       };
     }
@@ -433,7 +575,8 @@
     /** 彻底删掉，不进回收站。用户主动清空时才走这里。 */
     async function purgeArticle(id) {
       const list = await readAll();
-      const next = list.filter((a) => a.id !== id);
+      const spaceKey = await getActiveSpaceKey();
+      const next = list.filter((a) => !(a.id === id && inSpace(a, spaceKey)));
       if (next.length === list.length) return { ok: false, error: '文章不存在' };
       await writeAll(next);
       return { ok: true };
@@ -521,17 +664,22 @@
       const history = Array.isArray(prev.history) ? prev.history.slice() : [];
       history.push({
         at: prev.updatedAt || Date.now(),
-        title: prev.title || cipherField('未命名', spaceKey),
+        title: prev.title || (await cipherField('未命名', spaceKey)),
         content: String(prev.content || ''),
       });
       while (history.length > MAX_REVISIONS) history.shift();
       const nextTitle = h.title || found.title || '未命名';
       const nextContent = String(h.content || '');
+      const [encTitle, encContent, encSummary] = await Promise.all([
+        cipherField(nextTitle, spaceKey),
+        cipherField(nextContent, spaceKey),
+        cipherField(makeSummary(nextContent), spaceKey),
+      ]);
       list[i] = {
         ...prev,
-        title: cipherField(nextTitle, spaceKey),
-        content: cipherField(nextContent, spaceKey),
-        summary: cipherField(makeSummary(nextContent), spaceKey),
+        title: encTitle,
+        content: encContent,
+        summary: encSummary,
         history,
         updatedAt: Date.now(),
       };
@@ -564,13 +712,21 @@
       return found;
     }
 
-    /** 有多少文件已经没有任何文章引用了。 */
+    /** 有多少文件已经没有任何文章引用了（严格解密当前空间且保守跳过其他加密空间，杜绝误删私密附件）。 */
     async function listOrphanFiles() {
       const all = await readAll();
+      const spaceKey = await getActiveSpaceKey();
       const used = {};
+      let hasForeignPrivateSpace = false;
       for (const a of all) {
-        for (const s of collectRefs(a.content)) used[s] = true;
+        if (a.spaceHash && !inSpace(a, spaceKey)) {
+          hasForeignPrivateSpace = true;
+          continue;
+        }
+        const decoded = inSpace(a, spaceKey) ? await decodeArticle(a, spaceKey) : a;
+        for (const s of collectRefs(decoded.content)) used[s] = true;
       }
+      if (hasForeignPrivateSpace) return [];
       const files = await backend.listFiles();
       return files.filter((f) => !used[f.stored]);
     }
@@ -603,15 +759,17 @@
 
     async function getProposals(articleId) {
       if (!articleId) return [];
+      const spaceKey = await getActiveSpaceKey();
       const all = await readAll();
-      const found = all.find((a) => a.id === articleId);
+      const found = all.find((a) => a.id === articleId && inSpace(a, spaceKey));
       return found && Array.isArray(found.proposals) ? found.proposals : [];
     }
 
     async function saveProposals(articleId, proposals) {
       if (!articleId) return [];
+      const spaceKey = await getActiveSpaceKey();
       const list = await readAll();
-      const idx = list.findIndex((a) => a.id === articleId);
+      const idx = list.findIndex((a) => a.id === articleId && inSpace(a, spaceKey));
       if (idx === -1) return [];
       const valid = Array.isArray(proposals) ? proposals : [];
       list[idx].proposals = valid;
@@ -630,7 +788,7 @@
         if (unres.length > 0) {
           out.push({
             articleId: a.id,
-            title: a.title || '未命名',
+            title: (spaceKey ? await decipherField(a.title, spaceKey) : a.title) || '未命名',
             count: unres.length,
             proposals: unres,
           });

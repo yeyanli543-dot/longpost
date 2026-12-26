@@ -13,7 +13,7 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { validateUUIDParam } from '@server/common/utils/validation';
+import { validateUUIDParam, parsePositiveInt } from '@server/common/utils/validation';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { AccessCodesService } from './access-codes.service';
@@ -21,6 +21,7 @@ import { LoginWithCodeDto } from './dto/login-with-code.dto';
 import { CreateAccessCodeDto } from './dto/create-access-code.dto';
 import { UpdateAccessCodeDto } from './dto/update-access-code.dto';
 import { BatchCreateAccessCodeDto } from './dto/batch-create-access-code.dto';
+import { ToggleAccessCodeDto } from './dto/toggle-access-code.dto';
 import type {
   AccessCodeItem,
   AccessCodeListResponse,
@@ -71,8 +72,8 @@ export class AccessCodesController {
   ): Promise<AccessCodeListResponse> {
     const userId = req.user?.id ?? '';
     await this.authService.ensureAdmin(userId);
-    const pageNum = parseInt(page, 10) || 1;
-    const pageSizeNum = parseInt(pageSize, 10) || 20;
+    const pageNum = parsePositiveInt(page, 1);
+    const pageSizeNum = parsePositiveInt(pageSize, 20, 100);
     return this.accessCodesService.list(pageNum, pageSizeNum, keyword);
   }
 
@@ -134,7 +135,7 @@ export class AccessCodesController {
   async toggleStatus(
     @Req() req: AuthRequest,
     @Param('id') id: string,
-    @Body() body: { status: 'active' | 'disabled' },
+    @Body() body: ToggleAccessCodeDto,
   ): Promise<AccessCodeItem> {
     validateUUIDParam(id, 'accessCodeId');
     const userId = req.user?.id ?? '';
@@ -153,8 +154,8 @@ export class AccessCodesController {
     validateUUIDParam(id, 'accessCodeId');
     const userId = req.user?.id ?? '';
     await this.authService.ensureAdmin(userId);
-    const pageNum = parseInt(page, 10) || 1;
-    const pageSizeNum = parseInt(pageSize, 10) || 10;
+    const pageNum = parsePositiveInt(page, 1);
+    const pageSizeNum = parsePositiveInt(pageSize, 10, 100);
     return this.accessCodesService.getLogs(id, pageNum, pageSizeNum);
   }
 

@@ -45,6 +45,7 @@ export class OgController {
           and(
             isUuid ? eq(articles.id, id) : eq(articles.slug, id),
             eq(articles.status, 'published'),
+            eq(articles.moderationStatus, 'approved'),
           ),
         )
         .limit(1);

@@ -485,5 +485,21 @@ export async function initDatabaseSchema(sql: postgres.Sql): Promise<void> {
       finished_at TIMESTAMPTZ(6)
     );
   `.simple().catch(() => {});
+
+  // 11. 高频查询复合索引（幂等建索引，显著降低时间线/搜索/评论/通知/私信扫描开销）
+  const indexes = [
+    `CREATE INDEX IF NOT EXISTS articles_pub_mod_created_idx ON articles (status, moderation_status, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS articles_author_created_idx ON articles (app_user_id, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS posts_mod_created_idx ON posts (moderation_status, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS posts_author_created_idx ON posts (app_user_id, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS posts_article_id_idx ON posts (article_id) WHERE article_id IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS comments_target_created_idx ON comments (content_type, content_id, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS notifications_user_unread_idx ON notifications (user_id, is_read, _created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS content_hashtags_target_idx ON content_hashtags (content_type, content_id)`,
+    `CREATE INDEX IF NOT EXISTS dm_messages_conv_created_idx ON dm_messages (conversation_id, _created_at DESC)`,
+  ];
+  for (const ddl of indexes) {
+    await sql.unsafe(ddl).catch(() => {});
+  }
 }
 

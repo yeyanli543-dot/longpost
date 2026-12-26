@@ -11,6 +11,7 @@ import { eq, and, count, ne } from 'drizzle-orm';
 import { appUsers, siteSettings } from '../../database/schema';
 import { authConfig } from '../../config/auth.config';
 import { isOwnerEmail } from '../../config/owner.config';
+import { sanitizeRelativeRedirect } from '@server/common/utils/validation';
 import type { AuthUser } from '@shared/api.interface';
 
 @Injectable()
@@ -38,8 +39,9 @@ export class OAuthService {
     if (!googleEnabled) {
       throw new BadRequestException('Google 登录已关闭');
     }
-    const state = redirectTo
-      ? Buffer.from(JSON.stringify({ redirectTo })).toString('base64url')
+    const safeRedirect = redirectTo ? sanitizeRelativeRedirect(redirectTo, '') : '';
+    const state = safeRedirect
+      ? Buffer.from(JSON.stringify({ redirectTo: safeRedirect })).toString('base64url')
       : undefined;
     const redirectUri = this.resolveRedirectUri(baseUrl);
     const params = new URLSearchParams({
@@ -90,7 +92,7 @@ export class OAuthService {
           Buffer.from(state, 'base64url').toString('utf-8'),
         );
         if (typeof decoded.redirectTo === 'string') {
-          redirectTo = decoded.redirectTo;
+          redirectTo = sanitizeRelativeRedirect(decoded.redirectTo, '/');
         }
       } catch {
         // ignore invalid state
@@ -130,14 +132,20 @@ export class OAuthService {
       }
 
       const userInfoResponse = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`,
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
       );
       if (!userInfoResponse.ok) {
         throw new BadRequestException('Google 用户信息获取失败');
       }
 
       const userInfo = await userInfoResponse.json();
-      const email = userInfo.email;
+      if (userInfo.aud !== authConfig.google.clientId) {
+        throw new BadRequestException('Google ID Token 受众不匹配');
+      }
+      if (userInfo.email_verified !== true && userInfo.email_verified !== 'true') {
+        throw new BadRequestException('Google 账号邮箱尚未验证');
+      }
+      const email = String(userInfo.email || '').trim().toLowerCase();
       const providerId = userInfo.sub;
       const nickname = userInfo.name || email.split('@')[0];
       const avatarUrl = userInfo.picture || undefined;

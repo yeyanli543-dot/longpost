@@ -16,6 +16,8 @@
  */
 
 import * as net from 'node:net';
+import * as http from 'node:http';
+import * as https from 'node:https';
 import { lookup as dnsLookup } from 'node:dns';
 
 /** 允许的协议 */
@@ -215,4 +217,125 @@ export function createGuardedLookup() {
       }
     });
   };
+}
+
+/**
+ * 经过 SSRF 守卫的流式 HTTP/HTTPS 请求（用于 AI 网关等需要流式读取响应的场景）。
+ * - 拒绝非 HTTP(S) 协议、内嵌账号密码与保留主机名
+ * - 连接期使用 createGuardedLookup() 防御 DNS rebinding
+ * - 不自动跟随 3xx 重定向，避免跳转至内网/云元数据地址
+ */
+export async function guardedStreamFetch(
+  rawUrl: string,
+  init: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Response> {
+  const check = checkOutboundUrl(rawUrl);
+  if (!check.ok || !check.url) {
+    const err: NodeJS.ErrnoException = new Error(check.reason || '目标地址不被允许');
+    err.code = 'ESSRFBLOCKED';
+    throw err;
+  }
+
+  const parsed = check.url;
+  const resolved = await resolvePublicHost(parsed.hostname);
+  if (!resolved.ok) {
+    const err: NodeJS.ErrnoException = new Error(resolved.reason || '目标地址不被允许');
+    err.code = 'ESSRFBLOCKED';
+    throw err;
+  }
+
+  const isHttps = parsed.protocol === 'https:';
+  const client = isHttps ? https : http;
+  const reqHeaders: Record<string, string | number> = { ...(init.headers || {}) };
+  delete reqHeaders.host;
+  delete reqHeaders.Host;
+  delete reqHeaders['content-length'];
+  delete reqHeaders['Content-Length'];
+
+  const payload = init.body !== undefined ? Buffer.from(init.body, 'utf8') : null;
+  if (payload) reqHeaders['Content-Length'] = payload.length;
+
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const req = client.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method: (init.method || 'GET').toUpperCase(),
+        headers: reqHeaders,
+        lookup: createGuardedLookup() as any,
+      },
+      (res) => {
+        if (settled) return;
+        settled = true;
+
+        const status = res.statusCode || 502;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(new Error(`安全拦截：上游返回重定向 (HTTP ${status})，已拒绝自动跟随`));
+          return;
+        }
+
+        const headers = new Headers();
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (val !== undefined) {
+            headers.set(key, Array.isArray(val) ? val.join(', ') : String(val));
+          }
+        }
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            res.on('data', (chunk) => {
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              controller.enqueue(new Uint8Array(buf));
+            });
+            res.on('end', () => controller.close());
+            res.on('error', (err) => controller.error(err));
+          },
+          cancel() {
+            res.destroy();
+          },
+        });
+
+        resolve(
+          new Response(stream, {
+            status,
+            statusText: res.statusMessage || '',
+            headers,
+          }),
+        );
+      },
+    );
+
+    const onAbort = () => {
+      const abortErr = new Error('请求已取消');
+      abortErr.name = 'AbortError';
+      req.destroy(abortErr);
+    };
+
+    if (init.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener('abort', onAbort, { once: true });
+      req.once('close', () => init.signal?.removeEventListener('abort', onAbort));
+    }
+
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
+    if (payload) req.write(payload);
+    req.end();
+  });
 }

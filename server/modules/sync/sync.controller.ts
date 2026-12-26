@@ -1,6 +1,7 @@
-import { Body, Controller, HttpCode, HttpStatus, Logger, Post } from '@nestjs/common';
+import { Body, Controller, HttpCode, HttpStatus, Logger, Post, UseGuards } from '@nestjs/common';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { WebdavProxyDto } from './dto/webdav-proxy.dto';
 import {
   checkOutboundUrl,
@@ -24,6 +25,7 @@ const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 
 @Controller('api/sync')
+@UseGuards(JwtAuthGuard)
 export class SyncController {
   private readonly logger = new Logger(SyncController.name);
 

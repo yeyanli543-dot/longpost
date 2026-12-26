@@ -27,6 +27,17 @@ const ARTICLE_STYLE = `
     .article-body ul, .article-body ol { margin: 16px 0; padding-left: 24px; }
     .article-body li { margin-bottom: 8px; }
     .article-body blockquote { border-left: 3px solid #1d9bf0; padding-left: 16px; margin: 20px 0; color: #71767b; font-style: italic; }
+    .article-body h4, .article-body h5, .article-body h6 { font-size: 17px; font-weight: 600; margin-top: 22px; margin-bottom: 10px; }
+    .article-body hr { border: 0; border-top: 1px solid #2f3336; margin: 28px 0; }
+    .article-body del { opacity: 0.7; }
+    .article-body .table-wrap { overflow-x: auto; margin: 20px 0; }
+    .article-body table { width: 100%; border-collapse: collapse; font-size: 15px; }
+    .article-body th, .article-body td { border: 1px solid #2f3336; padding: 8px 12px; text-align: left; }
+    .article-body th { background: #16181c; font-weight: 600; }
+    .article-body li.task-item { list-style: none; margin-left: -20px; }
+    .article-body li.task-item input { margin-right: 6px; vertical-align: middle; }
+    .article-body pre.code-block { background: #16181c; border: 1px solid #2f3336; border-radius: 10px; padding: 14px 16px; overflow-x: auto; margin: 20px 0; line-height: 1.55; }
+    .article-body pre.code-block code { background: transparent; padding: 0; font-size: 14px; }
     .article-body code { background: #16181c; padding: 2px 6px; border-radius: 4px; font-family: "SF Mono", Consolas, monospace; font-size: 0.9em; }
     .article-body a { color: #1d9bf0; text-decoration: none; }
     .article-body a:hover { text-decoration: underline; }
@@ -76,6 +87,7 @@ export interface ArticleTemplateParams {
   commentCount: number;
   likeCount: number;
   bookmarkCount: number;
+  readingMinutes?: number;
 }
 
 export function buildArticleHtml(params: ArticleTemplateParams): string {
@@ -107,6 +119,8 @@ export function buildArticleHtml(params: ArticleTemplateParams): string {
   const safeDate = escapeHtml(publishedAt);
   const safeSite = escapeHtml(siteName);
   const safeAssetBase = escapeHtml(assetBasePath);
+  const safePlatformJson = platformJson.replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+  const readingBadge = params.readingMinutes ? `<span>·</span><span>约 ${params.readingMinutes} 分钟阅读</span>` : '';
 
   const chartScriptTag = hasCharts
     ? `  <script src="${safeAssetBase}/vendor/echarts.min.js"></script>
@@ -204,16 +218,19 @@ ${ogImageMeta}  <meta property="og:url" content="${safeUrl}">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="${safeTitle}">
-  <meta name="theme-color" content="#1d9bf0">
+  <meta name="twitter:description" content="${safeExcerpt}">
+${twitterImageMeta}  <meta name="theme-color" content="#1d9bf0">
   <meta name="mobile-web-app-capable" content="yes">
   <link rel="icon" href="${safeAssetBase}/favicon.png">
   <link rel="apple-touch-icon" href="${safeAssetBase}/icon-192.png">
   <link rel="manifest" href="${safeAssetBase}/manifest.json">
+  <script type="application/json" id="__lp_platform__">${safePlatformJson}</script>
   <script>
     try {
-      window.__platform__ = JSON.parse('${platformJson}');
+      var el = document.getElementById('__lp_platform__');
+      window.__platform__ = el ? JSON.parse(el.textContent || '{}') : {};
     } catch (e) {
-      console.error('Failed to parse __platform__', e);
+      window.__platform__ = {};
     }
   </script>
 
@@ -236,6 +253,7 @@ ${ogImageMeta}  <meta property="og:url" content="${safeUrl}">
         <span class="author-name">${safeAuthor}</span>
         <span>·</span>
         <span>${safeDate}</span>
+        ${readingBadge}
       </div>
     </header>
 

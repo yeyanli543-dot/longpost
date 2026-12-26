@@ -18,6 +18,7 @@ export interface MailMessage {
   subject: string;
   text: string;
   html: string;
+  headers?: Record<string, string>;
 }
 
 export type MailProvider = 'console' | 'resend' | 'smtp';
@@ -102,6 +103,7 @@ export class Mailer {
         subject: message.subject,
         text: message.text,
         html: message.html,
+        ...(message.headers ? { headers: message.headers } : {}),
       }),
     });
 
@@ -126,6 +128,7 @@ export class Mailer {
       subject: message.subject,
       text: message.text,
       html: message.html,
+      ...(message.headers ? { headers: message.headers } : {}),
     });
     return true;
   }

@@ -14,7 +14,7 @@ document.getElementById('saveClipboard').addEventListener('click', async () => {
     }
     chrome.runtime.sendMessage({ type: 'save-clipboard', text: text });
     window.close();
-  } catch (error) {
+  } catch {
     hint.textContent = '读不到剪贴板，请确认扩展权限';
   }
 });
@@ -32,6 +32,15 @@ chrome.storage.local.get(['pairing']).then((data) => {
 chrome.runtime.sendMessage({ type: 'get-recent' }, (res) => {
   const box = document.getElementById('recentList');
   if (!box || !res || !res.ok || !res.items.length) return;
-  box.innerHTML = '<div style="color:#c9d1d9;margin-bottom:4px">最近剪藏</div>' +
-    res.items.map((item) => '· ' + String(item.title || '未命名').slice(0, 28)).join('<br />');
+  box.textContent = '';
+  const heading = document.createElement('div');
+  heading.style.color = '#c9d1d9';
+  heading.style.marginBottom = '4px';
+  heading.textContent = '最近剪藏';
+  box.appendChild(heading);
+  res.items.forEach((item) => {
+    const row = document.createElement('div');
+    row.textContent = '· ' + String(item.title || '未命名').slice(0, 28);
+    box.appendChild(row);
+  });
 });

@@ -1,0 +1,54 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Lint, Test & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps --no-audit --no-fund
+
+      - name: Check docs version alignment
+        run: npm run check:docs
+
+      - name: Check dependency lockfile hygiene
+        run: npm run check:deps
+
+      - name: Run ESLint
+        run: npm run eslint
+
+      - name: Run TypeScript type checks
+        run: npm run type:check
+
+      - name: Run unit test suite
+        run: npm test
+
+      - name: Build server and client
+        run: npm run build
+
+      - name: Verify desktop package files and logic
+        working-directory: desktop
+        run: |
+          node scripts/check-package-files.js
+          node scripts/smoke-test.js
+          node scripts/verify-mobile.js

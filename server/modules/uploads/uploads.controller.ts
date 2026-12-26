@@ -9,13 +9,14 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { diskStorage } from 'multer';
-import { mkdirSync, unlinkSync, statSync } from 'fs';
+import { readFileSync, mkdirSync, unlinkSync, statSync } from 'fs';
 import { extname, join, relative, sep } from 'path';
 import { randomBytes } from 'crypto';
 import sharp from 'sharp';
 
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { uploadConfig } from '../../config/upload.config';
+import { matchesImageMagicBytes } from '../../common/utils/validation';
 
 /** 可以直接当图片展示的后缀 */
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif', '.bmp']);
@@ -102,6 +103,19 @@ export class UploadsController {
     let finalSize = file.size;
     let finalMime = file.mimetype;
 
+    // 图片上传校验真实文件魔数，防止伪造扩展名（如 HTML/脚本改名 .png）
+    if (isImage) {
+      const header = readFileSync(file.path).subarray(0, 16);
+      if (!matchesImageMagicBytes(header, ext)) {
+        try {
+          unlinkSync(file.path);
+        } catch {
+          // ignore unlink error
+        }
+        throw new BadRequestException('图片文件内容与扩展名不匹配');
+      }
+    }
+
     // 对位图图片执行 Sharp 优化流水线：保持 EXIF 转向，最大宽高 1920px 等比压缩，统一转码高质量 WebP
     if (isImage && ext !== '.gif') {
       try {
@@ -123,7 +137,13 @@ export class UploadsController {
         finalSize = statSync(webpPath).size;
         finalMime = 'image/webp';
       } catch (err) {
-        this.logger.warn(`Sharp 图像转码失败，降级保存原图: ${err instanceof Error ? err.message : String(err)}`);
+        try {
+          unlinkSync(file.path);
+        } catch {
+          // ignore unlink error
+        }
+        this.logger.warn(`Sharp 图像校验或转码失败，已拒绝保存: ${err instanceof Error ? err.message : String(err)}`);
+        throw new BadRequestException('图片损坏或格式不受支持');
       }
     }
 

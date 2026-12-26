@@ -64,7 +64,7 @@ function extractPageData(onlySelection) {
     return text.length * (1 - linkRatio) + paragraphs * 25;
   }
 
-  /** 用段落重建正文，保留可读结构 */
+  /** 用段落重建正文，跳过嵌套在 li/blockquote/pre 里的子节点，避免重复抽取 */
   function rebuild(el) {
     var nodes = el.querySelectorAll ? el.querySelectorAll('h1,h2,h3,h4,p,li,blockquote,pre,td') : [];
     if (!nodes.length) return textOf(el).trim();
@@ -73,6 +73,7 @@ function extractPageData(onlySelection) {
     for (var i = 0; i < nodes.length; i += 1) {
       var node = nodes[i];
       if (isBoilerplate(node)) continue;
+      if (node.parentElement && node.parentElement.closest && node.parentElement.closest('li,blockquote,pre')) continue;
       var t = textOf(node).trim();
       if (!t) continue;
       var tag = node.tagName.toLowerCase();
@@ -145,9 +146,13 @@ async function postClip(config, payload) {
       headers: { 'Content-Type': 'application/json', 'X-LongPost-Token': config.token },
       body: JSON.stringify(payload),
     });
-    return res.ok;
-  } catch (error) {
-    return false;
+    if (res.ok) return { ok: true, status: res.status };
+    if (res.status === 401) return { ok: false, status: 401, error: '配对令牌已失效，请在设置里重新复制配对码' };
+    if (res.status === 413) return { ok: false, status: 413, error: '内容超过 512 KB 上限，请改为保存选区' };
+    if (res.status === 429) return { ok: false, status: 429, error: '请求过于频繁，请稍后再试' };
+    return { ok: false, status: res.status, error: '保存失败（HTTP ' + res.status + '）' };
+  } catch {
+    return { ok: false, status: 0, error: '连不上 LongPost：请确认桌面端已打开并开启本地桥' };
   }
 }
 
@@ -169,11 +174,17 @@ async function saveToLongPost(tabId, onlySelection, clipboardText) {
       selection: '',
     };
   } else {
-    const [injection] = await chrome.scripting.executeScript({
-      target: { tabId },
-      func: extractPageData,
-      args: [Boolean(onlySelection)],
-    });
+    let injection;
+    try {
+      [injection] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: extractPageData,
+        args: [Boolean(onlySelection)],
+      });
+    } catch {
+      notify('无法读取当前页面（浏览器内置页或受限页面），请先复制文字后点「从剪贴板保存」');
+      return;
+    }
     payload = injection && injection.result;
   }
 
@@ -186,9 +197,9 @@ async function saveToLongPost(tabId, onlySelection, clipboardText) {
     return;
   }
 
-  const ok = await postClip(config, payload);
-  if (!ok) {
-    notify('连不上 LongPost：请确认桌面端已打开并开启本地桥');
+  const result = await postClip(config, payload);
+  if (!result.ok) {
+    notify(result.error);
     return;
   }
 
@@ -214,7 +225,7 @@ async function fetchRecent() {
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data.items) ? data.items : [];
-  } catch (error) {
+  } catch {
     return [];
   }
 }

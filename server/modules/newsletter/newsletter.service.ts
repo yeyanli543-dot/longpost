@@ -17,6 +17,7 @@ import { and, count, desc, eq } from 'drizzle-orm';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@server/database/database.module';
 import { newsletterIssues, newsletterSubscribers } from '@server/database/schema';
 import { Mailer } from '@server/common/mail/mailer';
+import { toCsvRow } from '@server/common/utils/csv';
 import {
   buildArticleIssueEmail,
   buildConfirmEmail,
@@ -188,10 +189,17 @@ export class NewsletterService {
       .limit(1);
     if (already.length > 0) return { sent: 0, failed: 0, skipped: true };
 
-    const [issue] = await this.db
-      .insert(newsletterIssues)
-      .values({ articleId: article.id, subject: article.title || '新文章', status: 'sending' })
-      .returning({ id: newsletterIssues.id });
+    let issue: { id: string } | undefined;
+    try {
+      const [inserted] = await this.db
+        .insert(newsletterIssues)
+        .values({ articleId: article.id, subject: article.title || '新文章', status: 'sending' })
+        .returning({ id: newsletterIssues.id });
+      issue = inserted;
+    } catch {
+      // 并发触发时 unique(article_id) 会拦截第二次写入，安全跳过
+      return { sent: 0, failed: 0, skipped: true };
+    }
 
     const subscribers = await this.db
       .select({ email: newsletterSubscribers.email, token: newsletterSubscribers.unsubscribeToken })
@@ -203,16 +211,24 @@ export class NewsletterService {
     let failed = 0;
 
     for (const sub of subscribers) {
+      const unsubscribeUrl = this.baseUrl() + '/api/newsletter/unsubscribe?token=' + sub.token;
       const mail = buildArticleIssueEmail({
         siteName: this.siteName(),
         title: article.title || '新文章',
         summary: (article.excerpt || '').slice(0, 160),
         url,
         authorName: article.authorName || undefined,
-        unsubscribeUrl: this.baseUrl() + '/api/newsletter/unsubscribe?token=' + sub.token,
+        unsubscribeUrl,
       });
 
-      const ok = await this.mailer.send({ to: sub.email, ...mail });
+      const ok = await this.mailer.send({
+        to: sub.email,
+        ...mail,
+        headers: {
+          'List-Unsubscribe': `<${unsubscribeUrl}>`,
+          'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+        },
+      });
       if (ok) sent += 1;
       else failed += 1;
     }
@@ -235,10 +251,15 @@ export class NewsletterService {
       .from(newsletterSubscribers)
       .orderBy(desc(newsletterSubscribers.createdAt));
 
-    const escape = (value: string) => '"' + String(value).replace(/"/g, '""') + '"';
     const lines = ['email,status,created_at'];
     for (const row of rows) {
-      lines.push([escape(row.email), escape(row.status), escape(row.createdAt ? new Date(row.createdAt).toISOString() : '')].join(','));
+      lines.push(
+        toCsvRow([
+          row.email,
+          row.status,
+          row.createdAt ? new Date(row.createdAt).toISOString() : '',
+        ]),
+      );
     }
     return lines.join('\n');
   }

@@ -100,6 +100,10 @@
     ].join('');
   }
 
+  function wrapCdata(input) {
+    return '<![CDATA[' + String(input || '').replace(/\]\]>/g, ']]]]><![CDATA[>') + ']]>';
+  }
+
   /** 首页：文章列表 */
   function buildIndex(options) {
     const siteName = options.siteName || 'LongPost';
@@ -107,7 +111,7 @@
       .map(function (post) {
         return [
           '<li>',
-          '<h2><a href="posts/' + post.slug + '.html">' + escapeHtml(post.title) + '</a></h2>',
+          '<h2><a href="posts/' + escapeHtml(post.slug) + '.html">' + escapeHtml(post.title) + '</a></h2>',
           '<div class="meta">' + escapeHtml(post.date || '') + '</div>',
           post.excerpt ? '<p class="excerpt">' + escapeHtml(post.excerpt) + '</p>' : '',
           '</li>',
@@ -155,13 +159,17 @@
     const items = (options.posts || [])
       .map(function (post) {
         const url = siteUrl + '/posts/' + post.slug + '.html';
+        const parsedDate = post.date ? new Date(post.date) : null;
+        const pubDate = parsedDate && !Number.isNaN(parsedDate.getTime())
+          ? '<pubDate>' + parsedDate.toUTCString() + '</pubDate>'
+          : '';
         return [
           '<item>',
-          '<title>' + escapeHtml(post.title) + '</title>',
+          '<title>' + wrapCdata(post.title) + '</title>',
           '<link>' + escapeHtml(url) + '</link>',
           '<guid isPermaLink="true">' + escapeHtml(url) + '</guid>',
-          post.date ? '<pubDate>' + new Date(post.date).toUTCString() + '</pubDate>' : '',
-          post.excerpt ? '<description>' + escapeHtml(post.excerpt) + '</description>' : '',
+          pubDate,
+          post.excerpt ? '<description>' + wrapCdata(post.excerpt) + '</description>' : '',
           '</item>',
         ].join('');
       })

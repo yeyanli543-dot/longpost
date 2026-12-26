@@ -1,10 +1,11 @@
 import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '../../database/database.module';
 import { userAiSettings } from '../../database/schema';
 import { decryptSecret, encryptSecret, maskKey } from '../../common/utils/ai-crypto';
-import { consumeQuota, evaluateQuota, toDateKey } from '../../common/utils/ai-quota';
+import { evaluateQuota, toDateKey } from '../../common/utils/ai-quota';
 import { parseNdjson, parseSse, toGeminiPayload, type LlmProvider } from '../../common/utils/llm-stream';
+import { checkOutboundUrl, resolvePublicHost, guardedStreamFetch } from '../../common/security/outbound-host-guard';
 
 export interface AiCredentials {
   provider: LlmProvider;
@@ -141,6 +142,25 @@ export class AiService {
     };
   }
 
+  /** 校验用户自定义的 AI 接口地址，阻止 SSRF（禁止访问内网/环回/云元数据地址） */
+  private async assertSafeBaseUrl(provider: LlmProvider, rawBaseUrl: string): Promise<string> {
+    const cleaned = String(rawBaseUrl || '').trim().replace(/\/+$/, '');
+    if (provider === 'ollama' && process.env.AI_ALLOW_LOCAL_OLLAMA !== 'true') {
+      throw new BadRequestException(
+        '服务端模式默认不允许代理访问本机 Ollama（如需开启请配置 AI_ALLOW_LOCAL_OLLAMA=true）',
+      );
+    }
+    const urlCheck = checkOutboundUrl(cleaned);
+    if (!urlCheck.ok || !urlCheck.url) {
+      throw new BadRequestException(urlCheck.reason || 'AI 服务地址不被允许');
+    }
+    const resolved = await resolvePublicHost(urlCheck.url.hostname);
+    if (!resolved.ok) {
+      throw new BadRequestException(resolved.reason || 'AI 服务地址不被允许');
+    }
+    return cleaned;
+  }
+
   /** 保存 / 清除用户自带的 Key */
   async saveOwnKey(
     userId: string,
@@ -152,9 +172,15 @@ export class AiService {
       throw new BadRequestException('不支持的服务商');
     }
 
+    const candidateBaseUrl = input.baseUrl?.trim() || row?.baseUrl || DEFAULTS[nextProvider].baseUrl;
+    const isClearingKey = typeof input.apiKey === 'string' && !input.apiKey.trim();
+    const validatedBaseUrl = isClearingKey
+      ? candidateBaseUrl.replace(/\/+$/, '')
+      : await this.assertSafeBaseUrl(nextProvider, candidateBaseUrl);
+
     const patch: Partial<typeof userAiSettings.$inferInsert> = {
       provider: nextProvider,
-      baseUrl: input.baseUrl?.trim() || row?.baseUrl || DEFAULTS[nextProvider].baseUrl,
+      baseUrl: validatedBaseUrl,
       model: input.model?.trim() || row?.model || DEFAULTS[nextProvider].model,
     };
 
@@ -208,7 +234,8 @@ export class AiService {
   }
 
   /**
-   * 扣减额度（仅站点公共 Key 会扣）。
+   * 原子扣减额度（仅站点公共 Key 会扣）。
+   * 使用单条 PostgreSQL 条件 UPSERT 防止并发请求穿透每日限额；
    * 先扣再请求：这样中途断流也不会被白嫖。
    */
   async chargeQuota(userId: string, creds: AiCredentials): Promise<{ allowed: boolean; remaining: number; used: number }> {
@@ -216,21 +243,37 @@ export class AiService {
       return { allowed: true, remaining: -1, used: 0 };
     }
 
-    const row = await this.getRow(userId);
-    const today = toDateKey();
-    const decision = evaluateQuota(
-      row?.quotaDate ? { date: row.quotaDate, count: row.quotaCount } : null,
-      today,
-      this.quotaLimit,
-    );
-
-    if (!decision.allowed) {
-      return { allowed: false, remaining: 0, used: decision.used };
+    if (this.quotaLimit <= 0) {
+      return { allowed: false, remaining: 0, used: 0 };
     }
 
-    const next = consumeQuota({ date: row?.quotaDate ?? today, count: row?.quotaDate === today ? row?.quotaCount ?? 0 : 0 }, today);
-    await this.upsertRow(userId, { quotaDate: next.date, quotaCount: next.count });
-    return { allowed: true, remaining: Math.max(0, this.quotaLimit - next.count), used: next.count };
+    const today = toDateKey();
+    const limit = this.quotaLimit;
+
+    const updated = await this.db
+      .insert(userAiSettings)
+      .values({
+        userId,
+        quotaDate: today,
+        quotaCount: 1,
+      })
+      .onConflictDoUpdate({
+        target: userAiSettings.userId,
+        set: {
+          quotaDate: today,
+          quotaCount: sql`CASE WHEN ${userAiSettings.quotaDate} = ${today} THEN ${userAiSettings.quotaCount} + 1 ELSE 1 END`,
+          updatedAt: new Date(),
+        },
+        setWhere: sql`${userAiSettings.quotaDate} IS DISTINCT FROM ${today} OR ${userAiSettings.quotaCount} < ${limit}`,
+      })
+      .returning({ quotaCount: userAiSettings.quotaCount });
+
+    if (updated.length === 0) {
+      return { allowed: false, remaining: 0, used: limit };
+    }
+
+    const used = Number(updated[0].quotaCount || 0);
+    return { allowed: true, remaining: Math.max(0, limit - used), used };
   }
 
   /** 发起流式请求，逐段回调；返回完整文本 */
@@ -242,9 +285,19 @@ export class AiService {
   ): Promise<string> {
     const timeout = AbortSignal.timeout(120_000);
     const combined = AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal;
+    const isOwn = creds.source === 'own';
+
+    // 用户自带 Key 的目标地址必须通过连接期 SSRF 守卫（防 DNS rebinding 与重定向绕过）
+    const doFetch = async (url: string, init: { method: string; headers: Record<string, string>; body: string; signal: AbortSignal }): Promise<Response> => {
+      if (isOwn && !(creds.provider === 'ollama' && process.env.AI_ALLOW_LOCAL_OLLAMA === 'true')) {
+        await this.assertSafeBaseUrl(creds.provider, creds.baseUrl);
+        return guardedStreamFetch(url, init);
+      }
+      return fetch(url, { ...init, redirect: 'manual' });
+    };
 
     if (creds.provider === 'ollama') {
-      const res = await fetch(`${creds.baseUrl}/api/chat`, {
+      const res = await doFetch(`${creds.baseUrl}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: creds.model, messages, stream: true }),
@@ -256,7 +309,7 @@ export class AiService {
 
     if (creds.provider === 'gemini') {
       const url = `${creds.baseUrl}/v1beta/models/${encodeURIComponent(creds.model)}:streamGenerateContent?alt=sse`;
-      const res = await fetch(url, {
+      const res = await doFetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': creds.apiKey },
         body: JSON.stringify(toGeminiPayload(messages)),
@@ -266,7 +319,7 @@ export class AiService {
       return parseSse(res, onDelta);
     }
 
-    const res = await fetch(`${creds.baseUrl}/chat/completions`, {
+    const res = await doFetch(`${creds.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

@@ -25,7 +25,7 @@ const MAX_REQUESTS = 40;
 function corsHeaders(extraPrivateNetwork) {
   const headers = {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, X-LongPost-Token',
     'Access-Control-Max-Age': '600',
   };
@@ -73,7 +73,10 @@ function startBridge(options) {
     const wantsPrivate =
       String(req.headers['access-control-request-private-network'] || '').toLowerCase() === 'true';
 
+    let replied = false;
     const reply = (status, body) => {
+      if (replied || res.headersSent || res.writableEnded) return;
+      replied = true;
       record({ method: req.method, url: req.url, status });
       res.writeHead(
         status,
@@ -124,6 +127,7 @@ function startBridge(options) {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
+      if (replied) return;
       size += chunk.length;
       if (size > MAX_BODY) {
         reply(413, { ok: false, error: '内容太大' });
@@ -134,6 +138,7 @@ function startBridge(options) {
     });
 
     req.on('end', async () => {
+      if (replied) return;
       let body;
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');

@@ -11,6 +11,7 @@ import {
   type PostgresJsDatabase,
 } from '@server/database/database.module';
 import { articles, posts, articleImages, articleAttachments, appUsers, contentHashtags, hashtags, likes, reposts, comments, notifications } from '@server/database/schema';
+import { randomInt } from 'node:crypto';
 import { eq, desc, sql, ilike, and, asc, count, inArray } from 'drizzle-orm';
 import { UpdateArticleDto } from './dto/update-article.dto';
 import { AuthService } from '../auth/auth.service';
@@ -94,7 +95,7 @@ export class ArticlesService {
   private generateRandomSlug(length: number): string {
     let result = '';
     for (let i = 0; i < length; i++) {
-      result += this.SLUG_CHARS.charAt(Math.floor(Math.random() * this.SLUG_CHARS.length));
+      result += this.SLUG_CHARS.charAt(randomInt(0, this.SLUG_CHARS.length));
     }
     return result;
   }
@@ -300,7 +301,7 @@ export class ArticlesService {
        createdAt: posts.createdAt,
      })
    .from(posts)
-   .where(eq(posts.articleId, articleId))
+   .where(and(eq(posts.articleId, articleId), eq(posts.moderationStatus, 'approved')))
        .orderBy(desc(posts.createdAt));
 
     // Collect all unique user IDs for batch lookup
@@ -310,12 +311,7 @@ export class ArticlesService {
       userIds.add(this.getAuthorId(p));
     }
 
-     const userIdsArr: string[] = [...userIds];
-     const [nameMap, avatarMap, roleMap] = await Promise.all([
-       this.fetchUserNicknames(userIdsArr),
-       this.fetchUserAvatars(userIdsArr),
-       this.fetchUserRoles(userIdsArr),
-     ]);
+     const { nameMap, avatarMap, roleMap } = await this.fetchUserMeta([...userIds]);
 
     const linkedPostIds = linkedPostRows.map((p) => p.id);
     const [linkedPostHashtags, imageRows, attachmentRows, articleHashtags, authorAvatarUrl] = await Promise.all([
@@ -491,14 +487,13 @@ export class ArticlesService {
 
     const articleIds: string[] = rows.map((r) => r.id);
     const authorIds = [...new Set(rows.map((r) => this.getAuthorId(r)))];
-     const [imgCounts, attCounts, nameMap, hashtagsMap, avatarMap, roleMap] = await Promise.all([
+     const [imgCounts, attCounts, userMeta, hashtagsMap] = await Promise.all([
        this.countByArticle(articleImages, articleImages.articleId, articleIds),
        this.countByArticle(articleAttachments, articleAttachments.articleId, articleIds),
-       this.fetchUserNicknames(authorIds),
+       this.fetchUserMeta(authorIds),
        this.fetchContentHashtags('article', articleIds),
-       this.fetchUserAvatars(authorIds),
-       this.fetchUserRoles(authorIds),
      ]);
+     const { nameMap, avatarMap, roleMap } = userMeta;
 
      return rows.map((r) => {
        const aid: string = this.getAuthorId(r);
@@ -717,12 +712,7 @@ export class ArticlesService {
      let avatarMap: Map<string, string | null> = new Map<string, string | null>();
      let roleMap: Map<string, string> = new Map<string, string>();
      if (userIds.size > 0) {
-       const userIdsArr: string[] = [...userIds];
-       [nameMap, avatarMap, roleMap] = await Promise.all([
-         this.fetchUserNicknames(userIdsArr),
-         this.fetchUserAvatars(userIdsArr),
-         this.fetchUserRoles(userIdsArr),
-       ]);
+       ({ nameMap, avatarMap, roleMap } = await this.fetchUserMeta([...userIds]));
      }
 
     const articlesList: ArticleSummary[] = await this.buildSummaryList(articleRows);
@@ -813,138 +803,57 @@ export class ArticlesService {
     return result;
   }
 
-  private async fetchUserAvatar(userId: string): Promise<string | null> {
-    const map = await this.fetchUserAvatars([userId]);
-    return map.get(userId) ?? null;
-  }
-
-  private async fetchUserAvatars(userIds: string[]): Promise<Map<string, string | null>> {
-    const uniqueIds = [...new Set(userIds)];
-    const avatarMap = new Map<string, string | null>();
-    if (uniqueIds.length === 0) {
-      return avatarMap;
-    }
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const uuidIds = uniqueIds.filter((id: string) => uuidRegex.test(id));
-    const nonUuidIds = uniqueIds.filter((id: string) => !uuidRegex.test(id));
-    for (const id of nonUuidIds) {
-      avatarMap.set(id, null);
-    }
-    if (uuidIds.length === 0) {
-      return avatarMap;
-    }
-    try {
-      const users = await this.db
-        .select({
-          id: appUsers.id,
-          avatarUrl: appUsers.avatarUrl,
-        })
-        .from(appUsers)
-        .where(inArray(appUsers.id, uuidIds));
-
-      for (const u of users) {
-        avatarMap.set(u.id, u.avatarUrl);
-      }
-      for (const id of uuidIds) {
-        if (!avatarMap.has(id)) {
-          avatarMap.set(id, null);
-        }
-      }
-    } catch (err) {
-      this.logger.warn(`fetchUserAvatars failed: ${err instanceof Error ? err.message : String(err)}`);
-      for (const id of uuidIds) {
-        if (!avatarMap.has(id)) {
-          avatarMap.set(id, null);
-        }
-      }
-    }
-    return avatarMap;
-  }
-
-   private async fetchUserRoles(userIds: string[]): Promise<Map<string, string>> {
-     const uniqueIds = [...new Set(userIds)];
-     const roleMap = new Map<string, string>();
-     if (uniqueIds.length === 0) {
-       return roleMap;
-     }
-     const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-     const uuidIds = uniqueIds.filter((id: string) => uuidRegex.test(id));
-     const nonUuidIds = uniqueIds.filter((id: string) => !uuidRegex.test(id));
-     for (const id of nonUuidIds) {
-       roleMap.set(id, 'user');
-     }
-     if (uuidIds.length === 0) {
-       return roleMap;
-     }
-     try {
-       const users = await this.db
-         .select({
-           id: appUsers.id,
-           role: appUsers.role,
-         })
-         .from(appUsers)
-         .where(inArray(appUsers.id, uuidIds));
-
-       for (const u of users) {
-         roleMap.set(u.id, u.role);
-       }
-       for (const id of uuidIds) {
-         if (!roleMap.has(id)) {
-           roleMap.set(id, 'user');
-         }
-       }
-     } catch (err) {
-       this.logger.warn(`fetchUserRoles failed: ${err instanceof Error ? err.message : String(err)}`);
-       for (const id of uuidIds) {
-         if (!roleMap.has(id)) {
-           roleMap.set(id, 'user');
-         }
-       }
-     }
-     return roleMap;
-   }
-
-   private async fetchUserNicknames(userIds: string[]): Promise<Map<string, string>> {
+  /** 一次批量查询合并获取昵称、头像与角色（原 3 次独立 SELECT 合并为 1 次） */
+  private async fetchUserMeta(userIds: string[]): Promise<{
+    nameMap: Map<string, string>;
+    avatarMap: Map<string, string | null>;
+    roleMap: Map<string, string>;
+  }> {
     const uniqueIds = [...new Set(userIds)];
     const nameMap = new Map<string, string>();
-    if (uniqueIds.length === 0) {
-      return nameMap;
-    }
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-    const uuidIds = uniqueIds.filter((id: string) => uuidRegex.test(id));
-    const nonUuidIds = uniqueIds.filter((id: string) => !uuidRegex.test(id));
-    for (const id of nonUuidIds) {
-      nameMap.set(id, id.slice(0, 8));
-    }
-    if (uuidIds.length === 0) {
-      return nameMap;
-    }
-    try {
-      const users = await this.db
-        .select({
-          id: appUsers.id,
-          nickname: appUsers.nickname,
-        })
-        .from(appUsers)
-        .where(inArray(appUsers.id, uuidIds));
+    const avatarMap = new Map<string, string | null>();
+    const roleMap = new Map<string, string>();
+    if (uniqueIds.length === 0) return { nameMap, avatarMap, roleMap };
 
-      for (const u of users) {
-        nameMap.set(u.id, u.nickname);
-      }
-      for (const id of uuidIds) {
-        if (!nameMap.has(id)) {
-          nameMap.set(id, id.slice(0, 8));
-        }
-      }
-    } catch (err) {
-      this.logger.warn(`fetchUserNicknames failed, falling back to id display: ${err instanceof Error ? err.message : String(err)}`);
-      for (const id of uuidIds) {
-        if (!nameMap.has(id)) {
-          nameMap.set(id, id.slice(0, 8));
-        }
+    const uuidIds: string[] = [];
+    for (const id of uniqueIds) {
+      if (this.isUuid(id)) {
+        uuidIds.push(id);
+      } else {
+        nameMap.set(id, id.slice(0, 8));
+        avatarMap.set(id, null);
+        roleMap.set(id, 'user');
       }
     }
-    return nameMap;
+
+    if (uuidIds.length > 0) {
+      try {
+        const users = await this.db
+          .select({
+            id: appUsers.id,
+            nickname: appUsers.nickname,
+            avatarUrl: appUsers.avatarUrl,
+            role: appUsers.role,
+          })
+          .from(appUsers)
+          .where(inArray(appUsers.id, uuidIds));
+
+        for (const u of users) {
+          nameMap.set(u.id, u.nickname);
+          avatarMap.set(u.id, u.avatarUrl);
+          roleMap.set(u.id, u.role);
+        }
+      } catch (err) {
+        this.logger.warn(`fetchUserMeta failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      for (const id of uuidIds) {
+        if (!nameMap.has(id)) nameMap.set(id, id.slice(0, 8));
+        if (!avatarMap.has(id)) avatarMap.set(id, null);
+        if (!roleMap.has(id)) roleMap.set(id, 'user');
+      }
+    }
+
+    return { nameMap, avatarMap, roleMap };
   }
 
   async update(id: string, userId: string, data: UpdateArticleDto): Promise<void> {
@@ -968,6 +877,14 @@ export class ArticlesService {
     const isAdmin = await this.authService.isAdmin(userId);
     if (!isAdmin && existing[0].appUserId !== userId) {
       throw new ForbiddenException('无权修改他人的文章');
+    }
+
+    // 编辑路径同样执行内容风控，阻止先过审发布再篡改正文
+    if (!isAdmin && (data.title !== undefined || data.content !== undefined)) {
+      const validation = contentGuard.validateContent(`${data.title ?? existing[0].title} ${data.content ?? ''}`);
+      if (!validation.valid) {
+        throw new BadRequestException(`文章内容包含违规或垃圾信息关键词：${validation.matchedWords.join(', ')}`);
+      }
     }
 
     const hasContentFields =
@@ -1183,10 +1100,8 @@ export class ArticlesService {
     const articleIdArr = articleRows.map((r) => r.id);
     const postIdArr = postRows.map((r) => r.id);
 
-     const [nameMap, avatarMap, roleMap, imgCounts, attCounts, postHashtags, articleHashtags] = await Promise.all([
-       this.fetchUserNicknames([...userIds]),
-       this.fetchUserAvatars([...userIds]),
-       this.fetchUserRoles([...userIds]),
+     const [{ nameMap, avatarMap, roleMap }, imgCounts, attCounts, postHashtags, articleHashtags] = await Promise.all([
+       this.fetchUserMeta([...userIds]),
        articleIdArr.length > 0
         ? this.countByArticle(articleImages, articleImages.articleId, articleIdArr)
         : Promise.resolve(new Map<string, number>()),

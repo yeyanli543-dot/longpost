@@ -12,11 +12,16 @@ function getBinName(name) {
 
 function runCommand(command, args) {
   return new Promise((resolve) => {
-    const child = spawn(command, args, {
-      cwd,
-      stdio: 'inherit',
-      shell: process.platform === 'win32',
-    });
+    const isWin = process.platform === 'win32';
+    const child = isWin
+      ? spawn('cmd.exe', ['/d', '/s', '/c', [command, ...args].join(' ')], {
+          cwd,
+          stdio: 'inherit',
+        })
+      : spawn(command, args, {
+          cwd,
+          stdio: 'inherit',
+        });
 
     child.on('close', (code) => resolve(code || 0));
     child.on('error', () => resolve(1));

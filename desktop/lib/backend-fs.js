@@ -130,16 +130,23 @@ function createFsBackend() {
         .sort((a, b) => a.stored.localeCompare(b.stored));
     },
 
+    /** 严格限制文件路径在 files/ 目录内，防止 ../ 路径穿越 */
     readFileBlob(stored) {
-      const abs = path.join(filesDir(), stored);
-      if (!fs.existsSync(abs)) return null;
+      const safeName = path.basename(String(stored || ''));
+      if (!safeName || safeName === '.' || safeName === '..') return null;
+      const base = path.resolve(filesDir());
+      const abs = path.resolve(base, safeName);
+      if (!abs.startsWith(base + path.sep) || !fs.existsSync(abs)) return null;
       return fs.readFileSync(abs);
     },
 
     deleteFile(stored) {
       try {
-        const abs = path.join(filesDir(), stored);
-        if (!fs.existsSync(abs)) return false;
+        const safeName = path.basename(String(stored || ''));
+        if (!safeName || safeName === '.' || safeName === '..') return false;
+        const base = path.resolve(filesDir());
+        const abs = path.resolve(base, safeName);
+        if (!abs.startsWith(base + path.sep) || !fs.existsSync(abs)) return false;
         fs.unlinkSync(abs);
         return true;
       } catch {
@@ -149,7 +156,12 @@ function createFsBackend() {
 
     fileSize(stored) {
       try {
-        return fs.statSync(path.join(filesDir(), stored)).size;
+        const safeName = path.basename(String(stored || ''));
+        if (!safeName || safeName === '.' || safeName === '..') return 0;
+        const base = path.resolve(filesDir());
+        const abs = path.resolve(base, safeName);
+        if (!abs.startsWith(base + path.sep)) return 0;
+        return fs.statSync(abs).size;
       } catch {
         return 0;
       }

@@ -15,7 +15,7 @@ import { JwtAuthGuard, OptionalJwtAuthGuard, type AuthRequest } from '../auth/jw
 import { IdempotencyGuard } from '@server/common/guards/idempotency.guard';
 import { PostsService } from './posts.service';
 import { CreatePostDto } from './dto/create-post.dto';
-import { validateUUIDParam } from '@server/common/utils/validation';
+import { validateUUIDParam, parsePositiveInt } from '@server/common/utils/validation';
 import type {
   CreatePostResponse,
   PostItem,
@@ -47,8 +47,7 @@ export class PostsController {
     @Query('limit') limit?: string,
     @Query('view') view?: string,
   ): Promise<TimelineResponse> {
-    const limitNum = limit ? parseInt(limit, 10) : 20;
-    const safeLimit = Math.min(Math.max(limitNum, 1), 50);
+    const safeLimit = parsePositiveInt(limit, 20, 50);
     const cursorVal = cursor && cursor.trim() !== '' ? cursor : null;
     const safeView: 'all' | 'following' | 'hot' =
       view === 'following' || view === 'hot' ? view : 'all';

@@ -13,6 +13,8 @@ import { JwtService } from '@nestjs/jwt';
 import { Server, Socket } from 'socket.io';
 import { MeetingsService } from './meetings.service';
 import { AuthService } from '../auth/auth.service';
+import { isAccessTokenPayloadUsable } from '@server/common/utils/jwt-payload';
+import { isTokenVersionMismatched } from '@server/common/utils/token-version';
 
 interface MeetingUser {
   userId: string;
@@ -29,10 +31,16 @@ interface ActiveRoom {
   users: Map<string, MeetingUser>;
 }
 
+const wsCorsOrigin = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+  : process.env.NODE_ENV === 'production'
+    ? false
+    : true;
+
 @WebSocketGateway({
   namespace: '/meetings',
   cors: {
-    origin: '*',
+    origin: wsCorsOrigin,
     credentials: true,
   },
   transports: ['websocket', 'polling'],
@@ -67,9 +75,19 @@ export class MeetingSignalingGateway
       }
 
       const payload = this.jwtService.verify(token);
+      if (!isAccessTokenPayloadUsable(payload)) {
+        client.emit('error', { message: '无效的认证令牌' });
+        client.disconnect();
+        return;
+      }
       const user = await this.authService.validateUserActive(payload.sub);
       if (!user || !user.isActive || user.isBanned) {
         client.emit('error', { message: '账号已被封禁或停用' });
+        client.disconnect();
+        return;
+      }
+      if (isTokenVersionMismatched(payload, user)) {
+        client.emit('error', { message: '登录凭证已失效，请重新登录' });
         client.disconnect();
         return;
       }

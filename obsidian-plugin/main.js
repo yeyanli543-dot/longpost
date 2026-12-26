@@ -63,7 +63,10 @@ module.exports = class LongPostBridge extends Plugin {
       const res = await fetch('http://127.0.0.1:' + bridge.port + '/recent', {
         headers: { 'X-LongPost-Token': bridge.token },
       });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      if (!res.ok) {
+        if (res.status === 401) throw new Error('配对令牌已失效，请重启 LongPost 后重试');
+        throw new Error('HTTP ' + res.status);
+      }
       const data = await res.json();
       items = Array.isArray(data.items) ? data.items : [];
     } catch (error) {
@@ -76,7 +79,7 @@ module.exports = class LongPostBridge extends Plugin {
       return;
     }
 
-    const folder = normalizePath(this.app.vault.configDir ? 'LongPost' : 'LongPost');
+    const folder = normalizePath('LongPost');
     if (!this.app.vault.getAbstractFileByPath(folder)) {
       await this.app.vault.createFolder(folder).catch(() => {});
     }
@@ -88,8 +91,8 @@ module.exports = class LongPostBridge extends Plugin {
 
       const body = [
         '---',
-        'source: ' + (item.url || ''),
-        'captured: ' + (item.at || ''),
+        'source: ' + JSON.stringify(String(item.url || '')),
+        'captured: ' + JSON.stringify(String(item.at || '')),
         '---',
         '',
         item.content || '',

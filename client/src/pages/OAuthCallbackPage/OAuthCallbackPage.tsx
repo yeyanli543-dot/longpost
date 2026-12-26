@@ -44,7 +44,11 @@ const OAuthCallbackContent: React.FC = () => {
       try {
         const result = await setAuthFromOAuth(provider, code, stateParam);
         toast.success('登录成功');
-        const redirectTo = (result as { redirectTo?: string }).redirectTo || '/';
+        const rawRedirect = (result as { redirectTo?: string }).redirectTo;
+        const redirectTo =
+          typeof rawRedirect === 'string' && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+            ? rawRedirect
+            : '/';
         navigate(redirectTo, { replace: true });
       } catch (err) {
         const message =

@@ -1,7 +1,8 @@
 import { Controller, Get, Patch, Body, Req, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard, type AuthRequest } from '../auth/jwt-auth.guard';
 import { SiteSettingsService } from './site-settings.service';
-import type { SiteSettings, UpdateSiteSettingsRequest } from '@shared/api.interface';
+import { UpdateSiteSettingsDto } from './dto/update-site-settings.dto';
+import type { SiteSettings } from '@shared/api.interface';
 
 @Controller('api/site-settings')
 export class SiteSettingsController {
@@ -16,7 +17,7 @@ export class SiteSettingsController {
   @Patch()
   async updateSettings(
     @Req() req: AuthRequest,
-    @Body() data: UpdateSiteSettingsRequest,
+    @Body() data: UpdateSiteSettingsDto,
   ): Promise<SiteSettings> {
     const userId = req.user!.id;
     return this.siteSettingsService.updateSettings(userId, data);

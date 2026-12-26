@@ -20,7 +20,7 @@ import {
   registerSuccess,
   InMemoryThrottleStore,
 } from '@server/common/security/login-throttle';
-import { validateUUIDParam } from '@server/common/utils/validation';
+import { validateUUIDParam, resolveSafeBaseUrl } from '@server/common/utils/validation';
 import { AuthService } from './auth.service';
 import { JwtAuthGuard, OptionalJwtAuthGuard, type AuthRequest } from './jwt-auth.guard';
 import { OAuthService } from './oauth.service';
@@ -28,10 +28,10 @@ import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { UpdatePreferencesDto } from './dto/update-preferences.dto';
+import { UpdateProfileDto } from './dto/update-profile.dto';
 import type {
   AuthResponse,
   UserProfile,
-  UpdateProfileRequest,
   UserPublicProfile,
   UserHomepageResponse,
   BookmarkListResponse,
@@ -100,7 +100,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   async updateProfile(
     @Req() req: AuthRequest,
-    @Body() dto: UpdateProfileRequest,
+    @Body() dto: UpdateProfileDto,
   ): Promise<UserProfile> {
     return this.authService.updateProfile(req.user!.id, {
       nickname: dto.nickname,
@@ -181,17 +181,12 @@ export class AuthController {
       state,
       baseUrl,
     );
-    const token = await this.authService.oauthLogin(user.id, user.email);
+    const token = await this.authService.oauthLogin(user.id, user.email, user.nickname, user.role);
     return { token, user, redirectTo };
   }
 
   private getBaseUrl(req: Request): string | undefined {
-    const forwardedProto = req.headers['x-forwarded-proto'] as string | undefined;
-    const forwardedHost = req.headers['x-forwarded-host'] as string | undefined;
-    const host = forwardedHost || req.headers.host;
-    const proto = forwardedProto || (req.headers['x-forwarded-scheme'] as string) || 'https';
-    if (!host) return undefined;
-    return `${proto}://${host}`;
+    return resolveSafeBaseUrl(req.headers, req.protocol || 'https');
   }
 
   @Get('wechat/url')
