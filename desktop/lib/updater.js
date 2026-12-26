@@ -16,7 +16,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { app, shell, net } = require('electron');
+const { app, shell, net } = (() => {
+  try {
+    return require('electron');
+  } catch {
+    // 纯 Node 环境（如 CI 根目录单测未安装 desktop/node_modules）也能安全加载纯函数
+    return {};
+  }
+})();
 
 /** 仓库地址与「最新发布」入口（走 302 跳转，不吃 API 限流） */
 const REPO_BASE = 'https://github.com/yeyanli543-dot/longpost';
